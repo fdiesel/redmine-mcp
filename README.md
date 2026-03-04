@@ -1,3 +1,17 @@
+# Redmine MCP Server Fork
+
+This fork provides a prebuilt docker image for quick deployment.
+
+```bash
+docker pull ghcr.io/fdiesel/redmine-mcp:latest
+```
+
+Nginx Reverse Proxy override for FastMCPs DNS rebind protection
+
+```bash
+proxy_set_header Host "localhost:8000";
+```
+
 # Redmine MCP Server
 
 [![PyPI Version](https://img.shields.io/pypi/v/redmine-mcp-server.svg)](https://pypi.org/project/redmine-mcp-server/)
