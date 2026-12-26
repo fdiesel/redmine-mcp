@@ -1,7 +1,7 @@
 services:
   redmine-mcp:
     build: .
-    image: ghcr.io/fdiesel/redmine-mcp:v2.0.1
+    image: ghcr.io/fdiesel/redmine-mcp:v2.0.2
     env_file: .env
     ports:
       - "127.0.0.1:8000:8000"

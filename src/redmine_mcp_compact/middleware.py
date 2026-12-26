@@ -361,16 +361,48 @@ def _resolve_fields(fields: Args, project_id: Optional[int]) -> Args:
     return out
 
 
-def _differences(sent: Args, raw: Dict[str, Any]) -> List[str]:
-    """Submitted status, tracker, priority or assignee that did not land."""
+def _lost(issue_id: int, sent: Args) -> List[str]:
+    """What was sent but is not in the created issue.
+
+    Redmine drops a field without a word when the tracker does not use it.
+    """
+    saved = get_redmine_client().issue.get(issue_id).raw()
     missed = []
-    for kind in ("status", "tracker", "priority", "assigned_to"):
-        wanted = sent.get(f"{kind}_id")
-        if wanted in (None, ""):
+    for key, wanted in sent.items():
+        if wanted in (None, "", [], {}) or key not in _CHECKED:
             continue
-        if (raw.get(kind) or {}).get("id") != wanted:
-            missed.append(kind)
+        name = _CHECKED[key]
+        found = saved.get(name)
+        if isinstance(found, dict):
+            found = found.get("id")
+        if key == "description":
+            same = bool(found)
+        elif key in ("done_ratio", "estimated_hours"):
+            same = found is not None and float(found) == float(wanted)
+        else:
+            same = str(found) == str(wanted)
+        if not same:
+            missed.append(name)
     return missed
+
+
+_CHECKED = {
+    "status_id": "status",
+    "tracker_id": "tracker",
+    "priority_id": "priority",
+    "assigned_to_id": "assigned_to",
+    "parent_issue_id": "parent",
+    **{
+        k: k
+        for k in (
+            "description",
+            "start_date",
+            "due_date",
+            "done_ratio",
+            "estimated_hours",
+        )
+    },
+}
 
 
 async def _create_issue(args: Args, call: Call) -> Any:
@@ -397,10 +429,15 @@ async def _create_issue(args: Args, call: Call) -> Any:
         }
     )
     out = {"created": _issue(raw, _LIST_FIELDS), "url": _issue_url(raw["id"])}
-    missed = _differences(fields, raw)
+    sent = {**fields, "description": description}
+    missed = await in_thread(_lost, raw["id"], sent)
     if missed:
         out["not_applied"] = missed
-        out["hint"] = "The issue exists. Do not create it again; update these fields."
+        out["hint"] = (
+            "The issue exists, do not create it again. Redmine dropped these: either "
+            "the tracker has the field switched off or the account may not set it. "
+            "Try at most one update, then tell the user."
+        )
     for key in ("unverified_fields", "upload_warnings"):
         if raw.get(key):
             out[key] = raw[key]
@@ -409,9 +446,9 @@ async def _create_issue(args: Args, call: Call) -> Any:
 
 _REFUSED = "Redmine refused these; everything else was saved, do not resend it. "
 _MAY_NOT_EDIT = (
-    "Most likely the Redmine account of this server lacks the role permission "
-    '"Edit issues" (with "Edit own issues" it can only change issues it created). '
-    "Retrying does not help, tell the user."
+    'Either the Redmine account of this server lacks the role permission "Edit '
+    'issues" (with "Edit own issues" it can only change issues it created), or the '
+    "tracker has the field switched off. Retrying does not help, tell the user."
 )
 _UPDATE_PARAMS = (
     "uploads",

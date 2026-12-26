@@ -5,6 +5,7 @@ ActionMailer::Base.perform_deliveries = false
 statuses = [['New', false], ['In Progress', false], ['Complete', true], ['Confirmed', true], ['In Review', false]]
            .map { |n, c| IssueStatus.create!(name: n, is_closed: c) }
 trackers = %w[Requirement Task].map { |n| Tracker.create!(name: n, default_status: statuses[0]) }
+bug = Tracker.create!(name: 'Bug', default_status: statuses[0], core_fields: Tracker::CORE_FIELDS - %w[priority_id description due_date])
 %w[Low Normal High].each { |n| IssuePriority.create!(name: n, is_default: n == 'Normal') }
 %w[Development Consulting].each { |n| TimeEntryActivity.create!(name: n, active: true) }
 dev_role = Role.create!(name: 'Dev', permissions: Role.new.setable_permissions.map(&:name), assignable: true)
@@ -28,7 +29,7 @@ end
 dev = account('dev', 'Test', 'Dev')
 bot = account('bot', 'Shared', 'Bot')
 helper = account('helper', 'Own', 'Helper')
-demo = Project.create!(name: 'Demo Project', identifier: 'demo', is_public: false, trackers: trackers, enabled_module_names: %w[issue_tracking wiki time_tracking])
+demo = Project.create!(name: 'Demo Project', identifier: 'demo', is_public: false, trackers: trackers + [bug], enabled_module_names: %w[issue_tracking wiki time_tracking])
 bare = Project.create!(name: 'Bare', identifier: 'bare', is_public: false, trackers: trackers, enabled_module_names: %w[issue_tracking])
 Member.create!(principal: dev, project: demo, roles: [dev_role])
 Member.create!(principal: dev, project: bare, roles: [dev_role])

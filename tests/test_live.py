@@ -364,3 +364,29 @@ async def test_a_key_redmine_rejects_is_named_and_not_an_empty_result(
         ("list_redmine_projects", {}),
     ):
         assert "REDMINE_API_KEY" in await redmine.refused(tool, **args)
+
+
+async def test_fields_the_tracker_does_not_use_are_reported(redmine):
+    sent = {"priority": "High", "description": "lost", "due_date": "2030-01-31"}
+    created = await redmine.ok(
+        "create_redmine_issue", project_id="demo", subject="b", tracker="Bug", **sent
+    )
+    assert set(created["not_applied"]) == set(sent)
+    answer = await redmine.ok(
+        "update_redmine_issue", issue_id=created["created"]["id"], **sent
+    )
+    assert set(answer["not_applied"]) == set(sent)
+    assert "switched off" in answer["hint"]
+
+    kept = await redmine.ok(
+        "create_redmine_issue",
+        project_id="demo",
+        subject="t",
+        tracker="Task",
+        assigned_to="Test Dev",
+        parent_issue_id=created["created"]["id"],
+        estimated_hours=1.5,
+        done_ratio=20,
+        **sent,
+    )
+    assert "not_applied" not in kept, kept["not_applied"]
