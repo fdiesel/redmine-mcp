@@ -19,6 +19,9 @@ IssueCustomField.create!(name: 'Reported date', field_format: 'date', is_for_all
 [['Billable', '1'], ['Invoiced', '0']].each do |name, default|
   TimeEntryCustomField.create!(name: name, field_format: 'bool', is_required: true, default_value: default, visible: false, roles: [dev_role])
 end
+TimeEntryCustomField.create!(name: 'Start Time', field_format: 'string', visible: true)
+TimeEntryCustomField.create!(name: 'Kind', field_format: 'list', possible_values: %w[Remote Onsite], visible: true)
+IssueCustomField.create!(name: 'Internal', field_format: 'string', is_for_all: true, visible: false, roles: [dev_role], trackers: trackers)
 def account(login, first, last)
   user = User.new(firstname: first, lastname: last, mail: "#{login}@example.com", language: 'en')
   user.login = login
@@ -40,4 +43,6 @@ Member.create!(principal: helper, project: demo, roles: [helper_role])
   issue.status = i < 20 ? statuses[2] : statuses[i % 2]
   issue.save!
 end
+# Lets the accounts see which custom fields a time entry has.
+TimeEntry.create!(project: demo, user: dev, author: dev, hours: 1, spent_on: Date.new(2020, 1, 1), activity: TimeEntryActivity.first)
 puts "DEV_KEY=#{dev.api_key} BOT_KEY=#{bot.api_key} HELPER_KEY=#{helper.api_key} DEV_ID=#{dev.id}"

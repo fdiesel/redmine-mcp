@@ -317,7 +317,7 @@ async def test_project_lookups(redmine):
         "Own Helper",
     }
     fields = await redmine.ok("list_project_issue_custom_fields", project_id="demo")
-    assert [f["name"] for f in fields] == ["Reported date"]
+    assert [f["name"] for f in fields] == ["Reported date", "Internal"]
     assert await redmine.ok("list_redmine_versions", project_id="demo") == []
 
 
@@ -390,3 +390,103 @@ async def test_fields_the_tracker_does_not_use_are_reported(redmine):
         **sent,
     )
     assert "not_applied" not in kept, kept["not_applied"]
+
+
+async def book(redmine, **args):
+    issue = args.pop("issue", None) or await new_issue(redmine)
+    return await redmine.ok(
+        "manage_time_entry", issue_id=issue, hours=1, activity="Consulting", **args
+    )
+
+
+async def test_time_custom_fields_are_written_read_and_kept(redmine):
+    tools = {t.name: t for t in await redmine.client.list_tools()}
+    line = tools["manage_time_entry"].description.splitlines()[-1]
+    assert "Start Time" in line and "Kind" in line and "Billable" in line
+
+    booked = await book(
+        redmine, custom_fields={"start time": "09:00", "Kind": "Remote", "Billable": False}
+    )
+    assert "not_applied" not in booked, booked
+    entry = booked["booked"]
+    want = {"Start Time": "09:00", "Kind": "Remote", "Billable": "0", "Invoiced": "0"}
+    assert entry["custom_fields"] == want
+
+    changed = await redmine.ok(
+        "manage_time_entry",
+        action="update",
+        time_entry_id=entry["id"],
+        custom_fields={"Start Time": "10:30"},
+    )
+    assert changed["updated"]["custom_fields"] == {**want, "Start Time": "10:30"}
+    await redmine.ok(
+        "manage_time_entry", action="update", time_entry_id=entry["id"], comments="c"
+    )
+    listed = await redmine.ok("list_time_entries", issue_id=entry["issue"])
+    assert listed["entries"][0]["custom_fields"] == {**want, "Start Time": "10:30"}
+
+
+async def test_wrong_time_custom_fields_book_nothing(redmine):
+    issue = await new_issue(redmine)
+    call = {"issue_id": issue, "hours": 1, "activity": "Consulting"}
+    for custom, said in (
+        ({"Startzeit": "09:00"}, "Start Time (cf_"),
+        ({"cf_999": "x"}, "Start Time (cf_"),
+        ({"Kind": "Elsewhere"}, "Kind is not included in the list"),
+    ):
+        error = await redmine.refused("manage_time_entry", **call, custom_fields=custom)
+        assert said in error, error
+    error = await redmine.refused("manage_time_entry", **call, custom_fields="nonsense")
+    assert "custom_fields" in error
+    assert (await redmine.ok("list_time_entries", issue_id=issue))["count"] == 0
+
+
+async def test_hidden_time_custom_fields_are_named_not_dropped(redmine, monkeypatch):
+    use_account(monkeypatch, "HELPER_KEY")
+    issue = (await redmine.ok("list_redmine_issues", limit=1))["issues"][0]["id"]
+    call = {"issue_id": issue, "hours": 1, "activity": "Consulting"}
+    error = await redmine.refused(
+        "manage_time_entry", **call, custom_fields={"Billable": "0"}
+    )
+    assert "Valid: Start Time" in error and "Administration" in error
+    booked = await redmine.ok(
+        "manage_time_entry", **call, custom_fields={"Start Time": "08:00"}
+    )
+    assert booked["booked"]["custom_fields"] == {"Start Time": "08:00"}
+
+    # Names that cannot be checked beforehand are checked in the answer.
+    monkeypatch.setattr(lookup, "time_fields", lambda project_id=None: None)
+    error = await redmine.refused("manage_time_entry", **call, custom_fields={"X": "1"})
+    assert "cf_8" in error
+    booked = await redmine.ok(
+        "manage_time_entry", **call, custom_fields={"cf_2": "0", "cf_4": "08:00"}
+    )
+    assert booked["not_applied"] == ["2"], booked
+    assert "do not book it again" in booked["hint"]
+
+
+async def test_read_only_mode_books_nothing(redmine, monkeypatch):
+    issue = await new_issue(redmine)
+    monkeypatch.setenv("REDMINE_MCP_READ_ONLY", "true")
+    await redmine.refused(
+        "manage_time_entry", issue_id=issue, hours=1, activity="Consulting"
+    )
+    monkeypatch.delenv("REDMINE_MCP_READ_ONLY")
+    assert (await redmine.ok("list_time_entries", issue_id=issue))["count"] == 0
+
+
+async def test_issue_custom_fields_are_written_or_named(redmine, monkeypatch):
+    sent = {"Internal": "x", "Reported date": "2026-01-31"}
+    created = await redmine.ok(
+        "create_redmine_issue", project_id="demo", subject="cf", custom_fields=sent
+    )
+    issue = created["created"]["id"]
+    assert (await redmine.ok("get_redmine_issue", issue_id=issue))["custom_fields"] == sent
+
+    use_account(monkeypatch, "HELPER_KEY")
+    for tool, args in (
+        ("create_redmine_issue", {"project_id": "demo", "subject": "cf"}),
+        ("update_redmine_issue", {"issue_id": issue}),
+    ):
+        answer = await redmine.ok(tool, **args, custom_fields=sent)
+        assert "Internal" in answer["not_applied"]

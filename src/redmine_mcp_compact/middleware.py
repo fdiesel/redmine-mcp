@@ -12,9 +12,12 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
 from redmine_mcp_server.extensions import (
+    READ_ONLY_ERROR,
     get_redmine_client,
     handle_redmine_error,
     in_thread,
+    is_read_only_mode,
+    wrap_insecure_content,
 )
 
 from . import lookup
@@ -357,11 +360,45 @@ def _resolve_fields(fields: Args, project_id: Optional[int]) -> Args:
     custom = out.get("custom_fields")
     if isinstance(custom, (dict, str)):
         out.pop("custom_fields")
-        out.update(_json_object(custom, "custom_fields"))
+        for name, value in _json_object(custom, "custom_fields").items():
+            out[name] = lookup.flag(value)
     return out
 
 
-def _lost(issue_id: int, sent: Args) -> List[str]:
+def _custom_pairs(custom: Any) -> List[Any]:
+    """``(name or id, value)`` for both ways to write custom fields."""
+    if isinstance(custom, dict):
+        return list(custom.items())
+    return [(f.get("id"), f.get("value")) for f in custom or [] if isinstance(f, dict)]
+
+
+def _lost_custom(custom: Any, saved: Any) -> List[str]:
+    """Custom fields that are not in the answer as they were sent.
+
+    Redmine drops a field without a word when the account may not see it.
+    """
+
+    def label(value: Any) -> str:
+        return "".join(c for c in str(value).casefold() if c.isalnum())
+
+    def plain(value: Any) -> Any:
+        if isinstance(value, list):
+            return sorted(str(v) for v in value)
+        return "" if value is None else str(value)
+
+    found: Dict[str, Dict[str, Any]] = {}
+    for field in saved or []:
+        found[str(field["id"])] = found[f"cf{field['id']}"] = field
+        found[label(field["name"])] = field
+    missed = []
+    for key, value in _custom_pairs(custom):
+        field = found.get(label(key))
+        if field is None or plain(field.get("value")) != plain(value):
+            missed.append(str(field["name"] if field else key))
+    return missed
+
+
+def _lost(issue_id: int, sent: Args, custom: Any) -> List[str]:
     """What was sent but is not in the created issue.
 
     Redmine drops a field without a word when the tracker does not use it.
@@ -383,7 +420,7 @@ def _lost(issue_id: int, sent: Args) -> List[str]:
             same = str(found) == str(wanted)
         if not same:
             missed.append(name)
-    return missed
+    return missed + _lost_custom(custom, saved.get("custom_fields"))
 
 
 _CHECKED = {
@@ -413,6 +450,11 @@ async def _create_issue(args: Args, call: Call) -> Any:
     subject = args.pop("subject")
     description = args.pop("description", "")
     passthrough = {k: args.pop(k) for k in ("uploads",) if k in args}
+    custom = args.get("custom_fields")
+    if isinstance(custom, str):
+        custom = args["custom_fields"] = _json_object(custom, "custom_fields")
+    if isinstance(custom, dict):
+        custom = {name: lookup.flag(value) for name, value in custom.items()}
 
     def resolve() -> Any:
         project_id = lookup.project(project)
@@ -430,12 +472,13 @@ async def _create_issue(args: Args, call: Call) -> Any:
     )
     out = {"created": _issue(raw, _LIST_FIELDS), "url": _issue_url(raw["id"])}
     sent = {**fields, "description": description}
-    missed = await in_thread(_lost, raw["id"], sent)
+    missed = await in_thread(_lost, raw["id"], sent, custom)
     if missed:
         out["not_applied"] = missed
         out["hint"] = (
             "The issue exists, do not create it again. Redmine dropped these: either "
-            "the tracker has the field switched off or the account may not set it. "
+            "the tracker has the field switched off, or the Redmine account of this "
+            "server may not see or set it. "
             "Try at most one update, then tell the user."
         )
     for key in ("unverified_fields", "upload_warnings"):
@@ -448,7 +491,8 @@ _REFUSED = "Redmine refused these; everything else was saved, do not resend it. 
 _MAY_NOT_EDIT = (
     'Either the Redmine account of this server lacks the role permission "Edit '
     'issues" (with "Edit own issues" it can only change issues it created), or the '
-    "tracker has the field switched off. Retrying does not help, tell the user."
+    "tracker has the field switched off, or its role may not see the custom field. "
+    "Retrying does not help, tell the user."
 )
 _UPDATE_PARAMS = (
     "uploads",
@@ -483,6 +527,9 @@ async def _update_issue(args: Args, call: Call) -> Any:
     if fields.get("notes"):
         out["comment_added"] = True
     missed = [f.removesuffix("_id") for f in raw.get("unapplied_fields") or []]
+    if any(name.startswith("cf_") for name in missed):
+        names = await in_thread(_issue_field_names, raw["project"]["id"])
+        missed = [names.get(name, name) for name in missed]
     if missed:
         out["not_applied"] = missed
         out["hint"] = _REFUSED + _MAY_NOT_EDIT
@@ -496,6 +543,18 @@ async def _update_issue(args: Args, call: Call) -> Any:
     if raw.get("unverified_fields"):
         out["unverified_fields"] = raw["unverified_fields"]
     return out
+
+
+def _issue_field_names(project_id: int) -> Dict[str, str]:
+    try:
+        project = get_redmine_client().project.get(
+            project_id, include="issue_custom_fields"
+        )
+        fields = project.raw().get("issue_custom_fields") or []
+        return {f"cf_{f['id']}": f["name"] for f in fields}
+    except Exception as exc:
+        logger.warning("custom field names not readable: %s", exc)
+        return {}
 
 
 def _allowed_statuses(issue_id: int) -> Optional[List[Dict[str, Any]]]:
@@ -516,14 +575,41 @@ def _entry(raw: Dict[str, Any]) -> Dict[str, Any]:
         {
             "id": raw["id"],
             "hours": raw["hours"],
-            "spent_on": raw["spent_on"],
+            "spent_on": str(raw["spent_on"]),
             "activity": _name(raw["activity"]),
             "user": _name(raw["user"]),
             "project": _name(raw["project"]),
             "issue": (raw.get("issue") or {}).get("id"),
-            "comments": raw["comments"],
+            # Free text written by people, marked as the server marks it.
+            "comments": wrap_insecure_content(raw.get("comments") or ""),
+            "custom_fields": {
+                f["name"]: f.get("value") for f in raw.get("custom_fields") or []
+            },
         }
     )
+
+
+def _record(entry: Any) -> Dict[str, Any]:
+    return {"user": None, "project": None, "activity": None, **entry.raw()}
+
+
+def _save_time(request: Args) -> Dict[str, Any]:
+    """Create or update. The wrapped tool knows no custom fields and drops them."""
+    if is_read_only_mode():
+        raise Failed(dict(READ_ONLY_ERROR))
+    entries = get_redmine_client().time_entry
+    entry_id = request.get("time_entry_id")
+    fields = {k: v for k, v in request.items() if k != "time_entry_id"}
+    try:
+        if entry_id is None:
+            return _record(entries.create(**fields))
+        entries.update(entry_id, **fields)
+        return _record(entries.get(entry_id))
+    except Exception as exc:
+        kind = "time entry" if entry_id else "issue" if "issue_id" in fields else "project"
+        ref = entry_id or fields.get("issue_id") or fields.get("project_id")
+        context = {"resource_type": kind, "resource_id": ref}
+        raise Failed(handle_redmine_error(exc, "saving a time entry", context))
 
 
 async def _time_entry(args: Args, call: Call) -> Any:
@@ -543,9 +629,11 @@ async def _time_entry(args: Args, call: Call) -> Any:
     if action == "update" and "time_entry_id" not in args:
         raise Refusal("`time_entry_id` is required for update. Nothing was changed.")
 
+    custom = _json_object(args.pop("custom_fields", None), "custom_fields")
+
     def resolve() -> Args:
         client = get_redmine_client()
-        out: Args = {"action": action}
+        out: Args = {}
         if "hours" in args:
             out["hours"] = lookup.hours(args["hours"])
         if "spent_on" in args:
@@ -560,9 +648,14 @@ async def _time_entry(args: Args, call: Call) -> Any:
                     f"{', '.join(moved)} cannot be changed on an existing entry. "
                     "Nothing was changed."
                 )
+            if "activity" in args or custom:
+                project_id = client.time_entry.get(out["time_entry_id"]).project.id
             if "activity" in args:
-                entry = client.time_entry.get(out["time_entry_id"])
-                out["activity_id"] = lookup.activity(args["activity"], entry.project.id)
+                out["activity_id"] = lookup.activity(args["activity"], project_id)
+            if custom:
+                out["custom_fields"] = lookup.time_field_values(custom, project_id)
+            if len(out) == 1:
+                raise Refusal("No change was given. Nothing was changed.")
             return out
         if "issue_id" in args:
             out["issue_id"] = int(args["issue_id"])
@@ -574,10 +667,12 @@ async def _time_entry(args: Args, call: Call) -> Any:
             out["user_id"] = lookup.user(args["user"], project_id)
         elif lookup.configured_me():
             out["user_id"] = lookup.configured_me()
+        if custom:
+            out["custom_fields"] = lookup.time_field_values(custom, project_id)
         return out
 
     request = await in_thread(resolve)
-    raw = await call(request)
+    raw = await in_thread(_save_time, request)
     out: Dict[str, Any] = {
         "booked" if action == "create" else "updated": _entry(raw)
     }
@@ -587,6 +682,15 @@ async def _time_entry(args: Args, call: Call) -> Any:
         out["warning"] = (
             f"Booked for {_name(raw['user'])} instead of the requested user: this "
             "account may not log time for others. Do not book it again."
+        )
+    missed = _lost_custom(request.get("custom_fields"), raw.get("custom_fields"))
+    if missed:
+        out["not_applied"] = missed
+        out["hint"] = (
+            "Everything else was saved, do not book it again. The Redmine account "
+            "of this server may not see these fields in this project: an "
+            "administrator has to make them visible to its role under "
+            "Administration, Custom fields, Spent time. Tell the user."
         )
     return out
 
@@ -612,7 +716,14 @@ async def _time_entries(args: Args, call: Call) -> Any:
                 out[key] = lookup.date(args[key])
         return out
 
-    raw = await call(await in_thread(resolve))
+    def load() -> List[Dict[str, Any]]:
+        filters = resolve()
+        try:
+            return [_record(e) for e in get_redmine_client().time_entry.filter(**filters)]
+        except Exception as exc:
+            raise Failed(handle_redmine_error(exc, "listing time entries"))
+
+    raw = await in_thread(load)
     out: Dict[str, Any] = {
         "count": len(raw),
         "hours_sum": round(sum(e["hours"] for e in raw), 2),
@@ -781,12 +892,21 @@ def _error(envelope: Dict[str, Any]) -> ToolResult:
     )
 
 
+def _names(entries: List[Dict[str, Any]]) -> str:
+    # Administrator-defined, but still kept to one short line each.
+    return ", ".join(" ".join(str(e["name"]).split())[:40] for e in entries[:40])
+
+
+def _time_field_line() -> str:
+    fields = lookup.time_fields()
+    if not fields:
+        return ""
+    return f"Custom fields: {_names([{'name': n} for n in fields.values()])}."
+
+
 def _vocabulary_lines() -> Dict[str, str]:
     words = lookup.vocabulary()
-
-    def names(entries: List[Dict[str, Any]]) -> str:
-        # Administrator-defined, but still kept to one short line each.
-        return ", ".join(" ".join(str(e["name"]).split())[:40] for e in entries[:40])
+    names = _names
 
     status = words["status"]
     return {
@@ -813,10 +933,11 @@ class CompactMiddleware(Middleware):
         try:
             await in_thread(lookup.refresh)
             lines = _vocabulary_lines()
+            lines["time_fields"] = await in_thread(_time_field_line)
         except Exception as exc:  # listing tools must not fail over this
             logger.warning("vocabulary not readable: %s", exc)
             lines = dict.fromkeys(
-                ("statuses", "trackers", "priorities", "activities"), ""
+                ("statuses", "trackers", "priorities", "activities", "time_fields"), ""
             )
         out = []
         for tool in tools:

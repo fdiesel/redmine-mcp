@@ -15,7 +15,9 @@ repository was a fork of it.
   silently.
 - Returns `status` and `is_closed` on every issue, says when closed issues are
   hidden, and reports a status change that the workflow refused.
-- Books and corrects time.
+- Books and corrects time, including custom fields such as a start and end time,
+  which it takes by name and shows on every entry.
+- Reports custom fields that Redmine dropped, on issues and on time entries.
 
 ## Configuration
 
@@ -67,7 +69,7 @@ addresses cannot be guessed.
 
 ## Redmine settings that lose data silently
 
-- **Time entry custom fields:** Redmine drops every custom field that the role of the booking account cannot see, including its default value and even if the field is required. The booking succeeds without an error. If you use such fields, make them visible to the role of the server's account (Administration, Custom fields, Spent time).
+- **Time entry custom fields:** Redmine drops every custom field that the role of the booking account cannot see, including its default value and even if the field is required. Redmine reports no error. The server names the fields as unknown or `not_applied`. If you use such fields, make them visible to the role of the server's account (Administration, Custom fields, Spent time).
 - **Editing time entries:** before Redmine 6.1.6 ([#44610](https://www.redmine.org/issues/44610)), an edit by an account that cannot see such a field deletes the stored value. Do not give the role "Edit time logs" on an older version unless it can see all of these fields.
 - **Tracker fields:** a standard field that is switched off in the tracker, such as description or priority, is not stored. The server reports it as `not_applied`.
 

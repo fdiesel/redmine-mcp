@@ -1,7 +1,7 @@
 """The tool descriptions and input schemas a model sees.
 
-``{statuses}``, ``{trackers}``, ``{priorities}`` and ``{activities}`` are
-filled with this Redmine's own names, so a model never has to look them up.
+``{statuses}``, ``{trackers}``, ``{priorities}``, ``{activities}`` and
+``{time_fields}`` are filled with this Redmine's own names, so a model never has to look them up.
 """
 
 from typing import Any, Dict, Optional
@@ -139,7 +139,7 @@ SPECS: Dict[str, Dict[str, Any]] = {
     "manage_time_entry": {
         "description": (
             "Book time on an issue or project, or correct an existing entry.\n"
-            "{activities}"
+            "{activities}\n{time_fields}"
         ),
         "schema": _schema(
             {
@@ -154,6 +154,10 @@ SPECS: Dict[str, Dict[str, Any]] = {
                 "comments": _s(),
                 "spent_on": _s("YYYY-MM-DD, default today"),
                 "user": _s("Only to book for someone else"),
+                "custom_fields": {
+                    "type": "object",
+                    "description": 'By name, e.g. {"Start Time": "09:00"}',
+                },
                 "time_entry_id": _i("For update"),
             }
         ),

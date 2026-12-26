@@ -1,6 +1,6 @@
 [project]
 name = "redmine-mcp-compact"
-version = "2.0.2"
+version = "2.1.0"
 description = "Compact, forgiving front for jztan/redmine-mcp-server"
 readme = "README.md"
 license = {text = "MIT"}

@@ -9,6 +9,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
+from redminelib.exceptions import ForbiddenError
+
 from redmine_mcp_server.extensions import get_redmine_client
 
 _TTL = 600
@@ -212,3 +214,63 @@ def date(value: Any) -> str:
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         raise Refusal(f"Cannot read date {value!r}. Use YYYY-MM-DD.")
     return text
+
+
+def flag(value: Any) -> Any:
+    """Redmine writes a yes/no custom field as "1" or "0"."""
+    return ("1" if value else "0") if isinstance(value, bool) else value
+
+
+def time_fields(project_id: Optional[int] = None) -> Optional[Dict[int, str]]:
+    """The time entry custom fields this account may see, ``{id: name}``.
+
+    Redmine lists them only to administrators, but shows every one the account
+    may see, filled or not, on each time entry. ``None`` if there is no entry to
+    learn from. Not cached: what is visible depends on the account.
+    """
+    scopes: List[Dict[str, Any]] = [{"project_id": project_id}] if project_id else []
+    for scope in [*scopes, {}]:
+        try:
+            entries = list(get_redmine_client().time_entry.filter(limit=1, **scope))
+        except ForbiddenError:
+            continue
+        if entries:
+            fields = entries[0].raw().get("custom_fields") or []
+            return {f["id"]: f["name"] for f in fields}
+    return None
+
+
+_FIELDS_HELP = (
+    "A field that is missing here is hidden from the Redmine account of this "
+    "server: an administrator has to make it visible to its role under "
+    "Administration, Custom fields, Spent time. Do not retry, tell the user."
+)
+
+
+def time_field_values(
+    wanted: Dict[str, Any], project_id: Optional[int]
+) -> List[Dict[str, Any]]:
+    """``{"Start Time": "09:00"}`` as the ``{id, value}`` list Redmine takes."""
+    known = time_fields(project_id)
+    out = []
+    for key, value in wanted.items():
+        by_id = re.fullmatch(r"(?:cf_)?(\d+)", str(key).strip())
+        matches = [i for i, name in (known or {}).items() if _norm(name) == _norm(key)]
+        if not matches and by_id and (known is None or int(by_id[1]) in known):
+            matches = [int(by_id[1])]
+        if len(matches) != 1:
+            if known is None:
+                raise Refusal(
+                    f"Cannot look up custom field {key!r}: this account sees no time "
+                    "entry yet that would show the names. Nothing was changed. Use "
+                    'the field\'s id, e.g. {"cf_8": "09:00"}, or leave it out.'
+                )
+            names = ", ".join(f"{n} (cf_{i})" for i, n in known.items()) or "none"
+            problem = "Ambiguous" if matches else "Unknown"
+            raise Refusal(
+                f"{problem} time entry custom field {key!r}. Nothing was changed. "
+                f"Valid: {names}. {_FIELDS_HELP}"
+            )
+        value = "" if value is None else flag(value)
+        out.append({"id": matches[0], "value": value})
+    return out
