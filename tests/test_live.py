@@ -1,0 +1,321 @@
+"""Every offered tool against a real Redmine. Run through ``tests/run.sh``."""
+
+import json
+import os
+import threading
+
+import pytest
+from fastmcp import Client
+
+from redmine_mcp_compact import lookup
+from redmine_mcp_compact.specs import SPECS
+
+pytestmark = pytest.mark.skipif(
+    "DEV_KEY" not in os.environ, reason="needs the Redmine from tests/run.sh"
+)
+
+
+class Redmine:
+    def __init__(self, client):
+        self.client = client
+
+    async def raw(self, tool, **args):
+        result = await self.client.call_tool(tool, args, raise_on_error=False)
+        return result.is_error, json.loads(result.content[0].text)
+
+    async def ok(self, tool, **args):
+        failed, answer = await self.raw(tool, **args)
+        assert not failed, answer
+        return answer
+
+    async def refused(self, tool, **args):
+        failed, answer = await self.raw(tool, **args)
+        assert failed, answer
+        return answer["error"]
+
+
+@pytest.fixture
+async def redmine(monkeypatch):
+    # Every test starts like a freshly started server.
+    monkeypatch.setattr(lookup, "_vocab", {})
+    from redmine_mcp_server import main  # noqa: F401
+    from redmine_mcp_server.server import mcp
+
+    async with Client(mcp) as client:
+        yield Redmine(client)
+
+
+@pytest.fixture
+def as_bot(monkeypatch):
+    """The shared account: few permissions, acting for the person DEV_ID."""
+    from redmine_mcp_server import _client
+
+    monkeypatch.setattr(_client, "REDMINE_API_KEY", os.environ["BOT_KEY"])
+    monkeypatch.setattr(_client, "_legacy_client", None)
+    monkeypatch.setattr(_client, "_legacy_client_local", threading.local())
+    monkeypatch.setenv("REDMINE_ME_USER_ID", os.environ["DEV_ID"])
+
+
+async def new_issue(redmine, **fields):
+    created = await redmine.ok(
+        "create_redmine_issue", project_id="demo", subject="Fresh issue", **fields
+    )
+    return created["created"]["id"]
+
+
+async def test_tool_list_is_small_and_names_the_vocabulary(redmine):
+    tools = {t.name: t for t in await redmine.client.list_tools()}
+    assert set(tools) == set(SPECS)
+    size = sum(
+        len(json.dumps([t.name, t.description, t.input_schema])) for t in tools.values()
+    )
+    assert size < 14000
+    update = tools["update_redmine_issue"].description
+    assert "open: New, In Progress, In Review; closed: Complete, Confirmed" in update
+    assert "Development, Consulting" in tools["manage_time_entry"].description
+
+
+async def test_default_list_says_closed_issues_are_hidden(redmine):
+    answer = await redmine.ok("list_redmine_issues", project_id="demo")
+    assert answer["showing"] == "open issues only"
+    assert answer["closed_not_shown"] >= 20
+    assert all(i["is_closed"] is False for i in answer["issues"])
+    assert "description" not in answer["issues"][0]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"status": "Complete"},
+        {"status": "complete"},
+        {"status_id": 3},
+        {"status_name": "Complete"},
+        {"filters": {"status": "Complete"}},
+        {"filters": {"filters": {"status_id": "3"}}},
+        {"filters": '{"status": "Complete"}'},
+    ],
+)
+async def test_every_spelling_of_a_status_filter_filters(redmine, args):
+    answer = await redmine.ok("list_redmine_issues", **args)
+    assert answer["issues"]
+    assert {i["status"] for i in answer["issues"]} == {"Complete"}
+    assert all(i["is_closed"] for i in answer["issues"])
+
+
+async def test_filters_that_mean_nothing_are_refused(redmine):
+    assert "Valid: New" in await redmine.refused("list_redmine_issues", status="Done")
+    assert "foo" in await redmine.refused("list_redmine_issues", foo=1)
+    assert "demo" in await redmine.refused("list_redmine_issues", project_id="x")
+
+
+async def test_paging_and_other_filters(redmine):
+    first = await redmine.ok("list_redmine_issues", status="all", limit=10)
+    second = await redmine.ok(
+        "list_redmine_issues", status="all", limit=10, offset=first["next_offset"]
+    )
+    assert not {i["id"] for i in first["issues"]} & {i["id"] for i in second["issues"]}
+    tasks = await redmine.ok("list_redmine_issues", tracker="Task", assigned_to="me")
+    assert {i["tracker"] for i in tasks["issues"]} == {"Task"}
+    nobody = await redmine.ok("list_redmine_issues", assigned_to="none", status="all")
+    assert all("assigned_to" not in i for i in nobody["issues"])
+
+
+async def test_summary_counts_closed_issues(redmine):
+    answer = await redmine.ok("summarize_project_status", project_id="demo")
+    assert answer["closed"] >= 20
+    assert answer["total"] == answer["open"] + answer["closed"]
+    everything = await redmine.ok(
+        "list_redmine_issues", project_id="demo", status="all"
+    )
+    assert answer["total"] == everything["total"]
+
+
+async def test_create_update_and_history(redmine):
+    issue = await new_issue(
+        redmine,
+        description="- [ ] one\n- [ ] two",
+        tracker="Task",
+        priority="High",
+        assigned_to="Test Dev",
+        custom_fields={"Reported date": "2026-01-02"},
+    )
+    await redmine.ok(
+        "update_redmine_issue",
+        issue_id=issue,
+        fields={"status_name": "in progress", "notes": "started"},
+    )
+    answer = await redmine.ok(
+        "update_redmine_issue",
+        issue_id=issue,
+        status="Complete",
+        notes="finished",
+        description_edits=[{"find": "[ ] one", "replace": "[x] one"}],
+    )
+    assert answer["updated"]["is_closed"] is True
+    assert "not_applied" not in answer
+
+    read = await redmine.ok("get_redmine_issue", issue_id=issue, comment_limit=1)
+    assert (read["status"], read["is_closed"]) == ("Complete", True)
+    assert (read["tracker"], read["priority"]) == ("Task", "High")
+    assert "[x] one" in read["description"] and "[ ] two" in read["description"]
+    assert read["custom_fields"] == {"Reported date": "2026-01-02"}
+    assert [(h["from"], h["to"]) for h in read["status_history"]] == [
+        ("New", "In Progress"),
+        ("In Progress", "Complete"),
+    ]
+    assert read["comments_total"] == 2
+    assert len(read["comments"]) == 1 and "finished" in read["comments"][0]["text"]
+    none = await redmine.ok("get_redmine_issue", issue_id=issue, comment_limit=0)
+    assert "comments" not in none
+
+
+async def test_refused_transition_is_reported_and_the_comment_kept(redmine):
+    issue = await new_issue(redmine)
+    answer = await redmine.ok(
+        "update_redmine_issue", issue_id=issue, status="Confirmed", notes="kept"
+    )
+    assert answer["not_applied"] == ["status"]
+    assert "Confirmed" not in answer["allowed_statuses"]
+    assert "Complete" in answer["allowed_statuses"]
+    read = await redmine.ok("get_redmine_issue", issue_id=issue)
+    assert read["status"] == "New" and read["comments_total"] == 1
+
+
+async def test_bad_updates_change_nothing(redmine):
+    issue = await new_issue(redmine)
+    for fields in (
+        {"status": "Done"},
+        {"assigned_to": "Nobody"},
+        {"status": "Complete", "status_id": 1},
+        {"custom_fields": {"Reported dat": "2026-01-01"}},
+        {},
+    ):
+        await redmine.refused("update_redmine_issue", issue_id=issue, **fields)
+    read = await redmine.ok("get_redmine_issue", issue_id=issue)
+    assert read["status"] == "New" and read["comments_total"] == 0
+
+
+async def test_time_is_booked_corrected_and_summed(redmine):
+    issue = await new_issue(redmine)
+    booked = await redmine.ok(
+        "manage_time_entry",
+        issue_id=issue,
+        hours="1:30",
+        activity="development",
+        comments="work",
+        spent_on="2026-01-05",
+    )
+    entry = booked["booked"]
+    assert (entry["hours"], entry["activity"]) == (1.5, "Development")
+    assert (entry["issue"], entry["spent_on"]) == (issue, "2026-01-05")
+    await redmine.ok(
+        "manage_time_entry",
+        action="update",
+        time_entry_id=entry["id"],
+        hours=2,
+        activity="Consulting",
+    )
+    listed = await redmine.ok("list_time_entries", issue_id=issue, user="me")
+    assert listed["hours_sum"] == 2 and listed["count"] == 1
+    assert listed["entries"][0]["activity"] == "Consulting"
+
+
+async def test_time_that_cannot_be_booked_says_why(redmine):
+    issue = await new_issue(redmine)
+    error = await redmine.refused("manage_time_entry", issue_id=issue, hours=1)
+    assert "Development, Consulting" in error
+    error = await redmine.refused(
+        "manage_time_entry", project_id="bare", hours=1, activity="Consulting"
+    )
+    assert "Time tracking" in error
+    assert (await redmine.ok("list_time_entries", issue_id=issue))["count"] == 0
+
+
+async def test_shared_account_acts_for_the_person(redmine, as_bot):
+    mine = await redmine.ok("list_redmine_issues", assigned_to="me", status="all")
+    assert mine["total"] >= 30
+    issue = mine["issues"][0]["id"]
+    error = await redmine.refused(
+        "manage_time_entry", issue_id=issue, hours=1, activity="Consulting"
+    )
+    assert "Log spent time for other users" in error
+    error = await redmine.refused(
+        "manage_redmine_wiki_page", action="list", project_id="demo"
+    )
+    assert "View wiki" in error
+
+
+async def test_search(redmine):
+    answer = await redmine.ok("search_redmine_issues", query="Seed", project_id="demo")
+    assert answer["count"] == 25 and "more" in answer
+    assert {"status", "is_closed"} <= set(answer["issues"][0])
+
+
+async def test_wiki(redmine):
+    page = {"project_id": "Demo Project", "wiki_page_title": "Guide"}
+    wiki = "manage_redmine_wiki_page"
+    await redmine.ok(wiki, action="create", text="# Hello", **page)
+    edits = [{"find": "Hello", "replace": "Goodbye"}]
+    await redmine.ok(wiki, action="update", text_edits=edits, **page)
+    read = await redmine.ok(wiki, action="get", **page)
+    assert "# Goodbye" in read["text"]
+    listed = await redmine.ok(wiki, action="list", project_id="demo")
+    assert [p["title"] for p in listed] == ["Guide"]
+    await redmine.ok(wiki, action="delete", **page)
+
+
+async def test_relations_and_notes(redmine):
+    one, two = await new_issue(redmine), await new_issue(redmine)
+    relation = await redmine.ok(
+        "manage_issue_relation",
+        action="create",
+        issue_id=one,
+        issue_to_id=two,
+        relation_type="blocks",
+    )
+    read = await redmine.ok("get_redmine_issue", issue_id=one, include_relations=True)
+    assert read["relations"][0]["relation_type"] == "blocks"
+    await redmine.ok(
+        "manage_issue_relation", action="delete", relation_id=relation["id"]
+    )
+    await redmine.ok("update_redmine_issue", issue_id=one, notes="tpyo")
+    read = await redmine.ok("get_redmine_issue", issue_id=one)
+    await redmine.ok(
+        "manage_issue_note",
+        action="edit",
+        issue_id=one,
+        journal_id=read["comments"][0]["id"],
+        notes="typo",
+    )
+    read = await redmine.ok("get_redmine_issue", issue_id=one)
+    assert "typo" in read["comments"][0]["text"]
+
+
+async def test_attachment(redmine):
+    issue = await new_issue(
+        redmine, uploads=[{"filename": "a.txt", "content_base64": "aGFsbG8="}]
+    )
+    read = await redmine.ok("get_redmine_issue", issue_id=issue)
+    assert read["attachments"][0]["filename"] == "a.txt"
+    answer = await redmine.ok(
+        "get_redmine_attachment", attachment_id=read["attachments"][0]["id"]
+    )
+    assert answer["filename"] == "a.txt"
+
+
+async def test_project_lookups(redmine):
+    projects = await redmine.ok("list_redmine_projects")
+    assert {p["identifier"] for p in projects} == {"demo", "bare"}
+    members = await redmine.ok("list_project_members", project_id="demo")
+    assert {m["user"]["name"] for m in members} == {"Test Dev", "Shared Bot"}
+    fields = await redmine.ok("list_project_issue_custom_fields", project_id="demo")
+    assert [f["name"] for f in fields] == ["Reported date"]
+    assert await redmine.ok("list_redmine_versions", project_id="demo") == []
+
+
+async def test_listing_tools_survives_an_unreachable_redmine(redmine, monkeypatch):
+    def down():
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(lookup, "refresh", down)
+    assert len(await redmine.client.list_tools()) == len(SPECS)
