@@ -45,14 +45,18 @@ async def redmine(monkeypatch):
         yield Redmine(client)
 
 
+def use_account(monkeypatch, key):
+    from redmine_mcp_server import _client
+
+    monkeypatch.setattr(_client, "REDMINE_API_KEY", os.environ[key])
+    monkeypatch.setattr(_client, "_legacy_client", None)
+    monkeypatch.setattr(_client, "_legacy_client_local", threading.local())
+
+
 @pytest.fixture
 def as_bot(monkeypatch):
     """The shared account: few permissions, acting for the person DEV_ID."""
-    from redmine_mcp_server import _client
-
-    monkeypatch.setattr(_client, "REDMINE_API_KEY", os.environ["BOT_KEY"])
-    monkeypatch.setattr(_client, "_legacy_client", None)
-    monkeypatch.setattr(_client, "_legacy_client_local", threading.local())
+    use_account(monkeypatch, "BOT_KEY")
     monkeypatch.setenv("REDMINE_ME_USER_ID", os.environ["DEV_ID"])
 
 
@@ -307,7 +311,11 @@ async def test_project_lookups(redmine):
     projects = await redmine.ok("list_redmine_projects")
     assert {p["identifier"] for p in projects} == {"demo", "bare"}
     members = await redmine.ok("list_project_members", project_id="demo")
-    assert {m["user"]["name"] for m in members} == {"Test Dev", "Shared Bot"}
+    assert {m["user"]["name"] for m in members} == {
+        "Test Dev",
+        "Shared Bot",
+        "Own Helper",
+    }
     fields = await redmine.ok("list_project_issue_custom_fields", project_id="demo")
     assert [f["name"] for f in fields] == ["Reported date"]
     assert await redmine.ok("list_redmine_versions", project_id="demo") == []
@@ -319,3 +327,27 @@ async def test_listing_tools_survives_an_unreachable_redmine(redmine, monkeypatc
 
     monkeypatch.setattr(lookup, "refresh", down)
     assert len(await redmine.client.list_tools()) == len(SPECS)
+
+
+async def test_account_that_may_only_edit_its_own_issues(redmine, monkeypatch):
+    foreign = await new_issue(redmine)
+    use_account(monkeypatch, "HELPER_KEY")
+    answer = await redmine.ok(
+        "update_redmine_issue", issue_id=foreign, status="Complete", notes="kept"
+    )
+    assert answer["not_applied"] == ["status"] and answer["comment_added"]
+    # "Complete" is allowed by the workflow, so naming it would invite a retry.
+    assert "allowed_statuses" not in answer and "Edit issues" in answer["hint"]
+
+    own = await new_issue(redmine)
+    answer = await redmine.ok("update_redmine_issue", issue_id=own, status="Complete")
+    assert answer["updated"]["is_closed"] is True
+
+    booked = await redmine.ok(
+        "manage_time_entry",
+        action="create",
+        issue_id=foreign,
+        hours="0,5",
+        activity="Development",
+    )
+    assert booked["booked"]["user"] == "Own Helper"

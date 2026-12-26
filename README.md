@@ -32,8 +32,38 @@ All other variables of the
 [server](https://github.com/jztan/redmine-mcp-server#environment-variables-configuration)
 work too.
 
-**The default mode has no login.** Whoever can reach `/mcp` acts with the
-server's Redmine account, so do not expose it without protection in front.
+## Login
+
+`/mcp` is only open to people who signed in at an OpenID Connect provider such as
+[Pocket ID](https://pocket-id.org). The provider decides who gets in; every
+request then runs with the server's own Redmine account. MCP clients register
+themselves with this server, so the provider needs just one client.
+
+| Variable | Meaning |
+|---|---|
+| `REDMINE_MCP_BASE_URL` | Public address of this server without `/mcp` |
+| `OIDC_ISSUER` | Address of the provider |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | The client created there |
+| `REDMINE_MCP_JWT_SIGNING_KEY` | Long random value, `openssl rand -hex 32`. Changing it signs everyone out. |
+| `OIDC_SIGNING_ALG` | Signature the provider uses for this client, default `RS256` |
+| `REDMINE_MCP_ALLOWED_CLIENT_REDIRECT_URIS` | Default: the Claude apps and clients on the own computer |
+| `REDMINE_MCP_WITHOUT_LOGIN` | `true` turns the login off. Whoever reaches `/mcp` then acts as the Redmine account. |
+
+In Pocket ID: create a client with the callback
+`https://<this server>/auth/callback`, turn on PKCE, and restrict it to a user
+group. Without the restriction everyone with an account there gets in.
+
+In Claude: add a custom connector with `https://<this server>/mcp` and leave the
+client ID empty. The server must answer at the root of its host name, because
+clients also read `/.well-known/...`, `/register`, `/authorize`, `/token`,
+`/consent` and `/auth/callback`.
+
+Someone removed from the group is out at the next refresh, at most one access
+token lifetime later (set in the Pocket ID client, 60 minutes by default). Keep
+the volume at `/app/data`: it holds the logins, encrypted.
+
+`/health` answers without a login. So do the short-lived attachment links, whose
+addresses cannot be guessed.
 
 ## Run
 
@@ -51,8 +81,8 @@ pip install -e ".[test]" -c constraints.txt
 tests/run.sh
 ```
 
-This starts a throwaway Redmine in Docker and calls every offered tool against
-it. `REDMINE_VERSION=5.1 tests/run.sh` picks another version. Verified with 5.1,
+This starts a throwaway Redmine in Docker, calls every offered tool against it,
+and signs in against a stand-in OpenID provider. `REDMINE_VERSION=5.1 tests/run.sh` picks another version. Verified with 5.1,
 6.1 and 7.0.
 
 ## Update the server

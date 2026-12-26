@@ -407,6 +407,12 @@ async def _create_issue(args: Args, call: Call) -> Any:
     return out
 
 
+_REFUSED = "Redmine refused these; everything else was saved, do not resend it. "
+_MAY_NOT_EDIT = (
+    "Most likely the Redmine account of this server lacks the role permission "
+    '"Edit issues" (with "Edit own issues" it can only change issues it created). '
+    "Retrying does not help, tell the user."
+)
 _UPDATE_PARAMS = (
     "uploads",
     "description_edits",
@@ -442,20 +448,24 @@ async def _update_issue(args: Args, call: Call) -> Any:
     missed = [f.removesuffix("_id") for f in raw.get("unapplied_fields") or []]
     if missed:
         out["not_applied"] = missed
-        out["hint"] = "Redmine refused these; everything else was saved, do not resend it."
+        out["hint"] = _REFUSED + _MAY_NOT_EDIT
         if {"status", "status_name"} & set(missed):
-            out["allowed_statuses"] = await in_thread(_allowed_statuses, int(issue_id))
+            allowed = await in_thread(_allowed_statuses, int(issue_id))
+            # Redmine lists what the workflow allows even to an account that
+            # may not edit the issue at all.
+            if allowed and fields.get("status_id") not in [s["id"] for s in allowed]:
+                out["hint"] = _REFUSED + "The workflow does not allow this status now."
+                out["allowed_statuses"] = [s["name"] for s in allowed]
     if raw.get("unverified_fields"):
         out["unverified_fields"] = raw["unverified_fields"]
     return out
 
 
-def _allowed_statuses(issue_id: int) -> Optional[List[str]]:
+def _allowed_statuses(issue_id: int) -> Optional[List[Dict[str, Any]]]:
     """What the workflow lets this user set. Redmine 5.0 or later."""
     try:
         issue = get_redmine_client().issue.get(issue_id, include="allowed_statuses")
-        found = issue.raw().get("allowed_statuses")
-        return [s["name"] for s in found] if found is not None else None
+        return issue.raw().get("allowed_statuses")
     except Exception as exc:
         logger.warning("allowed statuses of #%s not readable: %s", issue_id, exc)
         return None
