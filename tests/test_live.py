@@ -351,3 +351,16 @@ async def test_account_that_may_only_edit_its_own_issues(redmine, monkeypatch):
         activity="Development",
     )
     assert booked["booked"]["user"] == "Own Helper"
+
+
+async def test_a_key_redmine_rejects_is_named_and_not_an_empty_result(
+    redmine, monkeypatch
+):
+    monkeypatch.setenv("WRONG_KEY", "0" * 40)
+    use_account(monkeypatch, "WRONG_KEY")
+    for tool, args in (
+        ("list_redmine_issues", {"assigned_to": "me"}),
+        ("list_redmine_issues", {"project_id": "demo"}),
+        ("list_redmine_projects", {}),
+    ):
+        assert "REDMINE_API_KEY" in await redmine.refused(tool, **args)

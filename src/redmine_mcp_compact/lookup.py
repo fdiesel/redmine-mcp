@@ -39,9 +39,12 @@ def refresh() -> None:
     users discloses nothing.
     """
     global _vocab, _vocab_at
+    client = get_redmine_client()
+    # Redmine answers a wrong key with what strangers may see, often nothing.
+    # Only this address refuses it, so ask it before trusting any answer.
+    client.user.get("current")
     if _vocab and time.monotonic() - _vocab_at < _TTL:
         return
-    client = get_redmine_client()
     _vocab = {
         "status": [
             {"id": s.id, "name": s.name, "is_closed": bool(getattr(s, "is_closed", 0))}

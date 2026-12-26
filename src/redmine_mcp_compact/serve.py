@@ -15,7 +15,7 @@ import uvicorn
 from fastmcp.server.auth.oauth_proxy.upstream import OAuthError
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from mcp.server.auth.provider import TokenError
-from redmine_mcp_server import main as server
+from redmine_mcp_server import _client, main as server
 from redmine_mcp_server._env import get_required, get_required_secret
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,9 @@ def build_app():
     if server.REDMINE_AUTH_MODE != "legacy":
         return server.app
     login = build_login()
+    # The server would send the caller's token to Redmine as if Redmine had
+    # issued it. Redmine does not know it and answers as to a stranger.
+    _client.get_access_token = lambda: None
     server.mcp.auth = login
     return server.build_authenticated_app(server.mcp, login)
 

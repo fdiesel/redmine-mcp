@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import os
 import re
 import secrets
 import socket
@@ -133,11 +134,11 @@ def site(monkeypatch, tmp_path):
         server.should_exit = True
 
 
-def ask(client, token=None):
+def ask(client, token=None, method="tools/list", **params):
     headers = {"accept": "application/json, text/event-stream"}
     if token:
         headers["authorization"] = f"Bearer {token}"
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     return client.post("/mcp", headers=headers, json=body)
 
 
@@ -226,6 +227,21 @@ def test_sign_in_use_and_refresh(site):
     renewed = refresh(client, tokens)
     assert renewed.status_code == 200
     assert ask(client, renewed.json()["access_token"]).status_code == 200
+
+
+@pytest.mark.skipif("DEV_KEY" not in os.environ, reason="needs tests/run.sh")
+def test_signed_in_calls_use_the_redmine_account(site):
+    """And not the provider's token, which Redmine would treat as anonymous."""
+    client, _ = site
+    token = sign_in(client)["access_token"]
+    answer = ask(
+        client,
+        token,
+        "tools/call",
+        name="list_redmine_issues",
+        arguments={"project_id": "demo", "status": "closed", "limit": 1},
+    )
+    assert '\\"is_closed\\":true' in answer.text, answer.text
 
 
 def test_withdrawn_access_ends_at_the_next_refresh(site):
