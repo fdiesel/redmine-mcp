@@ -65,6 +65,12 @@ the volume at `/app/data`: it holds the logins, encrypted.
 `/health` answers without a login. So do the short-lived attachment links, whose
 addresses cannot be guessed.
 
+## Redmine settings that lose data silently
+
+- **Time entry custom fields:** Redmine drops every custom field that the role of the booking account cannot see, including its default value and even if the field is required. The booking succeeds without an error. If you use such fields, make them visible to the role of the server's account (Administration, Custom fields, Spent time).
+- **Editing time entries:** before Redmine 6.1.6 ([#44610](https://www.redmine.org/issues/44610)), an edit by an account that cannot see such a field deletes the stored value. Do not give the role "Edit time logs" on an older version unless it can see all of these fields.
+- **Tracker fields:** a standard field that is switched off in the tracker, such as description or priority, is not stored. The server reports it as `not_applied`.
+
 ## Run
 
 ```bash
